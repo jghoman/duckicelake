@@ -10,6 +10,247 @@ Tags: `behavior` (undocumented or surprising but not a bug), `bug`
 
 ---
 
+## 2026-06-09 — Meta: two compatibility axes, only one managed
+
+### `compat` `doc` — file-format vs REST-surface drift are independent
+*Cross-cutting; refer to from individual findings.*
+
+duckicelake faces two independent spec-compatibility axes:
+
+1. **File format** (v2 → v3) — Avro shape, Puffin DV, row lineage, v3
+   primitive types. The `pyiceberg_v3.py` shim is the active mitigation
+   here, monkey-patching `pyiceberg.manifest`, `pyiceberg.table.update`,
+   `_apply_table_update`, and `IcebergType.handle_primitive_type`.
+2. **REST API surface** (action names, request body shapes, error
+   envelopes). No shim, no mitigation. The proxy implements the names
+   from an older snapshot of the Iceberg REST OpenAPI spec — e.g.
+   `add-partition-spec` but not `add-spec`. As clients move forward,
+   this gap grows.
+
+The `pyiceberg == 0.11.*` pin documented in summary.md was justified by
+axis 1 (the shim's coupling to private symbols). The pin ALSO protects
+against axis 2 — PyIceberg 0.11 still uses some older action names that
+the proxy accepts. That second justification is not in summary.md and
+should be added.
+
+**Implication for adoption:** "supports modern Iceberg clients" is
+narrower than it appears. The shim solves the file format problem for
+PyIceberg only (not Trino, not Spark — they have their own paths).
+Nothing solves the REST-surface drift, for any client, ever, until the
+proxy itself catches up — or a server-side action-name aliasing layer
+is added.
+
+**Minimum-cost fix for REST drift:** alias the new action names to the
+old ones inside the commit-table dispatcher in `server.py`. ~10 lines.
+Probably also `add-sort` → `add-sort-order`, possibly others — needs a
+sweep of PyIceberg / Trino / Spark current action vocabulary.
+
+## 2026-06-09 — Phase 2 (commit actions)
+
+### `bug` `compat` — All 404 error envelopes use `NoSuchNamespaceException` regardless of resource type
+`tests/clients/test_trino_read.py::test_trino_reads_*` (all xfail strict)
+
+The proxy returns 404 with an Iceberg-spec-shaped error envelope, but
+the `type` field is always `NoSuchNamespaceException`, regardless of
+which resource is missing:
+
+| Request | Expected `type` | Actual `type` |
+|---|---|---|
+| GET `/v1/{p}/namespaces/{n}/tables/{nope}` | `NoSuchTableException` | `NoSuchNamespaceException` |
+| GET `/v1/{p}/namespaces/{n}/views/{nope}` | `NoSuchViewException` | `NoSuchNamespaceException` |
+| GET `/v1/{p}/namespaces/{nope}/...` | `NoSuchNamespaceException` | `NoSuchNamespaceException` ✓ |
+
+The first two are bugs. The third is correct (by accident).
+
+**Why it matters — Trino blast radius:**
+Trino's iceberg-rest connector calls the views endpoint *first* on
+SELECT to disambiguate view-vs-table. On 404 with type
+`NoSuchNamespaceException`, Trino concludes that the *namespace* doesn't
+exist and bails immediately rather than falling back to the table
+endpoint. Net effect: **Trino can list tables (uses the namespace tables
+endpoint, separate code path) but cannot read or describe them.**
+
+Verified:
+- `SHOW TABLES FROM iceberg.{ns}` — works
+- `SELECT * FROM iceberg.{ns}.t` — fails with "View does not exist"
+- `DESCRIBE iceberg.{ns}.t` — fails with "View does not exist"
+- `SHOW CREATE TABLE iceberg.{ns}.t` — fails with "View does not exist"
+
+**Fix:** dispatch the correct exception type per resource — these are
+all spec-defined exception types. About a dozen lines in `server.py`'s
+not-found handlers.
+
+**Adoption implication:** **duckicelake is currently unusable from
+Trino for the common case.** The README claims compat with Trino; in
+practice every meaningful query fails. This is one of the highest-
+priority fixes — it's blocking a documented client.
+
+There is also a separate inconsistency: many other 404 paths (e.g. the
+namespace-CRUD missing-namespace ones in `negative/test_not_found.py`)
+return the FastAPI default `{"detail": "Not Found"}` envelope, not the
+Iceberg-spec `{"error": {...}}` envelope. Mixed bag — needs a sweep.
+
+### `bug` — Format-version downgrade v3 → v2 silently accepted
+`tests/commit_actions/test_format_upgrade.py::test_downgrade_v3_to_v2_rejected` (xfail strict)
+
+Iceberg spec forbids format-version downgrade. The proxy accepts
+`{action: upgrade-format-version, format-version: 2}` against a v3 table
+with **200 OK** and updates its `duckicelake.format-version` sidecar
+property to `"2"`. A subsequent LoadTable returns
+`"format-version": 2`.
+
+**Why it matters:** v3 tables can carry features (Puffin DV files, row
+lineage, v3 primitive types) that have no v2 representation. Flipping
+back to v2 leaves a corrupt table: v2-shape manifests for files that
+were registered with v3 semantics, or v3 features whose metadata
+suddenly has no spec carrier.
+
+The action name on the wire is `upgrade-format-version`. Per spec, the
+intent is monotonic. The fix is a guard in the dispatcher:
+`if requested < current: reject 400`.
+
+### `bug` — Sort-order fields leak across tables
+`tests/commit_actions/test_sort_order.py::test_sort_order_leaks_fields_across_tables`
+
+A LoadTable response for table B's sort-order includes fields written
+by `add-sort-order` commits on **other** tables. Verified by:
+
+1. Fresh PG state, fresh test stack.
+2. Create namespace A, table A. Commit `add-sort-order(order-id=1,
+   fields=[(source-id=1, asc)])` against A.
+3. Create namespace B, table B (different `table_id`). Commit
+   `add-sort-order(order-id=1, fields=[(source-id=1, desc)])` against B.
+4. `LoadTable B` returns `sort-orders[1].fields` with **2 entries** —
+   A's field + B's field.
+
+A single in-test reproduction also shows the response sort-order
+accumulating *six* fields after only *one* add-sort-order call when
+prior tests in the session left state behind. Independently:
+
+```
+"order-id": 1,
+"fields": [
+    {asc, source-id 2, nulls-last},         # ← leak from a prior test
+    {desc, source-id 2, nulls-first},       # actual fields this test sent
+    {asc, source-id 1, nulls-last},         # ← leak
+    {desc, source-id 2, nulls-first},       # duplicate
+    {desc, source-id 2, nulls-first},       # duplicate
+    {desc, source-id 2, nulls-first}        # duplicate
+]
+```
+
+Root cause likely in `catalog.py`'s sort-order read path:
+`SELECT ... FROM ducklake_sort_info JOIN ducklake_sort_expression ...`
+probably missing a `WHERE table_id = ?` filter (or has a broken JOIN).
+Duplicates suggest a cross-product without a uniqueness clause.
+
+**Why it matters:**
+- Severe correctness bug. Sort-order metadata is supposed to be
+  table-scoped; cross-table leakage means catalog state isn't tenant-
+  isolated even within one DuckLake.
+- Pushdown / sort-aware optimizers in Spark / Trino / DuckDB receive
+  bogus sort info — could lead to wrong results if a reader trusts the
+  declared sort order for skip-merging.
+- Suggests the same class of bug may exist for any other sidecar /
+  ducklake_* table query that returns lists.
+
+### `bug` `compat` — Proxy doesn't accept the spec-current `add-spec` action name
+`tests/commit_actions/test_partition_spec_changes.py::test_pyiceberg_update_spec_uses_add_spec_name` (xfail strict)
+
+PyIceberg 0.11 issues `add-spec` as the commit-table action name when
+evolving partition specs. The proxy rejects with:
+
+```
+NotImplementedException: Unknown commit update: add-spec
+```
+
+The older name `add-partition-spec` works — verified by direct REST with
+identity / year / month / day / hour / bucket[N] / truncate[N] / multi-
+field specs. README's commit-actions table uses the old name and shows
+all transforms supported. They ARE supported in proxy logic — just
+unreachable via PyIceberg's stock API.
+
+**Why it matters:** every PyIceberg user trying to partition or evolve
+a spec hits this. The workaround is constructing the commit-table body
+by hand and POSTing through `httpx` — not realistic for end users.
+Similarly affects Trino + Spark depending on which action name their
+Iceberg-REST clients send.
+
+**Suggested fix:** accept both `add-spec` and `add-partition-spec`
+(and similarly `add-sort-order` / `add-sort` if applicable) in
+`server.py`'s commit action dispatcher. Aliases the rename in
+flight.
+
+### `bug` — `rename-column` commit action is silently dropped
+`tests/commit_actions/test_schema_changes.py::test_rename_column` (xfail strict)
+
+PyIceberg `update_schema().rename_column("v", "value")` issues a
+commit-table with the rename update. The proxy returns 200. A fresh
+LoadTable still shows the old field name (`v`, not `value`).
+
+Iceberg-spec allows rename freely (field-id stays stable). The proxy
+either doesn't translate the rename into a DuckLake `ALTER TABLE …
+RENAME COLUMN`, or DuckLake's ALTER doesn't propagate to the
+materialised schema doc.
+
+**Why it matters:** any tooling that drives off Iceberg field names
+(BI tools, data catalogs, dbt) breaks silently on rename. Users see no
+error, just that the rename "didn't take." Worst kind of bug.
+
+### `bug` — `int → long` type promotion returns 501
+`tests/commit_actions/test_schema_changes.py::test_promote_int_to_long` (xfail strict)
+
+PyIceberg `update_schema().update_column("id", LongType())` hits the
+proxy and returns:
+
+```
+NotImplementedException: Type change for column 'id' not supported: int → long
+```
+
+Iceberg spec explicitly allows this widening (and several others:
+`float → double`, `decimal(p, s) → decimal(p', s)` with `p' > p`).
+
+**Why it matters:** spec compliance gap. Tables started small and
+later widened — a common evolution path — can't be done in-place.
+Workaround is the manual "create new, copy data, swap" dance.
+
+
+
+### `behavior` — PyIceberg `overwrite()` lands as `summary.operation=delete`
+`tests/commit_actions/test_add_snapshot_overwrite.py::test_overwrite_advances_snapshot`
+
+PyIceberg's `table.overwrite(rows)` decomposes into a
+`delete-by-predicate` followed by an `append`. The proxy reports the
+last DuckLake snapshot's `summary.operation` based on its
+`ducklake_snapshot_changes.changes_made` text, which for the final
+sub-commit ends up labeled `delete`.
+
+Observed snapshot (post-overwrite):
+```
+operation=delete, added-data-files=1, added-records=1,
+                  total-data-files=1, total-records=1
+```
+
+So row state is correct (1 file, 1 record after replacing the prior 3),
+but a reader inspecting `summary.operation` to reason about history
+sees `delete`. The Iceberg spec lists `overwrite` as the right tag.
+
+**Why it matters:**
+- Time-travel UIs that visualise history (e.g. Nessie-style) mis-label
+  user-overwrite actions as deletes.
+- Anything that drives behavior off `operation` (compaction policy,
+  retention, change-data-feed) sees a different action than the user
+  performed.
+- The README's commit-actions table claims `add-snapshot
+  (append/overwrite/replace/delete)` maps to DuckLake operations
+  faithfully; this is the first cell that doesn't.
+
+Probably fixable in `catalog.py`'s `tables_touched_by_snapshot` /
+materialise summary path: produce `overwrite` when the snapshot
+contains *both* added data files and tombstones, `delete` only when
+it's tombstones-only. Untested whether DuckLake retains the
+"replace-in-place" hint.
+
 ## 2026-06-09 — Phase 1 (negative)
 
 ### `bug` — `?snapshot-id=N` silently ignores non-existent ids
