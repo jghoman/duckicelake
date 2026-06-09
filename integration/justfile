@@ -44,6 +44,10 @@ logs SERVICE:
 shell:
     {{compose}} exec runner /bin/bash
 
+# Same as `shell` but without TTY allocation — for scripted use
+shell-pipe:
+    {{compose}} exec -T runner /bin/bash
+
 # psql into the pg container
 psql:
     {{compose}} exec pg psql -U "${POSTGRES_USER:-ducklake}" -d "${POSTGRES_DB:-ducklake}"
@@ -59,26 +63,26 @@ trino-cli:
 
 # Run the full suite, or pass pytest args/paths positionally
 test *ARGS:
-    {{compose}} exec runner pytest "$@"
+    {{compose}} exec -T runner pytest "$@"
 
 # Run a specific file (convenience over `just test path`)
 test-file PATH:
-    {{compose}} exec runner pytest "$@"
+    {{compose}} exec -T runner pytest "$@"
 
 # Run tests matching a marker
 test-mark MARK:
-    {{compose}} exec runner pytest -m "$@"
+    {{compose}} exec -T runner pytest -m "$@"
 
 # Rerun last failures
 rerun:
-    {{compose}} exec runner pytest --lf
+    {{compose}} exec -T runner pytest --lf
 
 # Coverage report (HTML into reports/)
 coverage:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p reports
-    {{compose}} exec runner pytest --cov=duckicelake --cov-report=html:/tests/.cov-html
+    {{compose}} exec -T runner pytest --cov=duckicelake --cov-report=html:/tests/.cov-html
     runner_id=$({{compose}} ps -q runner)
     docker cp "${runner_id}:/tests/.cov-html" ./reports/coverage
 

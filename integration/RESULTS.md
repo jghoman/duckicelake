@@ -18,19 +18,24 @@ client behaviors without a reference comparison yet.
 
 | Finding | Differential result | Status |
 |---|---|---|
-| 404 envelope: all `NoSuchNamespaceException` | duckicelake collapses; baseline returns `NoSuchViewException` / `NoSuchTableException` | 🟢 confirmed bug |
+| 404 envelope: all `NoSuchNamespaceException` | duckicelake collapses; baseline returns `NoSuchViewException` / `NoSuchTableException` per resource | 🟢 confirmed bug |
 | PyIceberg `overwrite()` → `operation=delete` | duckicelake reports `delete`; baseline reports `append` | 🟢 confirmed bug |
 | `FixedType(N)` → `binary` | duckicelake collapses; baseline preserves `fixed[16]` | 🟢 confirmed bug |
 | Nested types as bare strings | duckicelake returns `"type": "list"`; baseline returns the full nested object and PyIceberg parses it | 🟢 confirmed bug |
 | `int → long` promotion 501 | duckicelake refuses; baseline applies it | 🟢 confirmed bug |
 | `rename-column` silently dropped | duckicelake doesn't apply; baseline does | 🟢 confirmed bug |
-| `?snapshot-id=N` ignored | **both** duckicelake and baseline return current. | ⚪ **re-classified — Iceberg-ecosystem behavior, not a duckicelake bug.** Spec apparently permits ignoring the server-side hint; clients filter via inline `metadata.snapshots[]`. |
-| Sort-order leak across tables | not yet run against baseline | 🟡 |
-| v3 → v2 format downgrade accepted | not yet run against baseline | 🟡 |
-| `add-spec` action name unrecognized | not yet run against baseline | 🟡 |
-| `UUIDType` write path failure | not yet run against baseline | 🟡 |
-| Compact path missing `s3://` scheme | baseline has no compact endpoint, can't compare | ⚫ duckicelake-only feature |
+| Sort-order leak across tables | duckicelake leaks (2 fields in B's order); baseline scopes per-table (1 field) | 🟢 confirmed bug |
+| `add-spec` action name unrecognized | duckicelake 501; baseline accepts | 🟢 confirmed bug |
 | Trino can't read (NoSuchView misdispatch) | downstream of the 404-envelope bug → fixed by that | 🟢 (transitive) |
+| `?snapshot-id=N` ignored | **both** duckicelake and baseline return current snapshot | ⚪ **re-classified — Iceberg-ecosystem behavior, not a duckicelake bug.** Spec apparently permits ignoring the server-side hint; clients filter via inline `metadata.snapshots[]`. |
+| `UUIDType` write path failure | minimal differential case: **both impls succeed**. Original primitive-test failure was likely PyIceberg-specific around mixed-input lists. | ⚪ **likely spurious / re-investigate** |
+| day-partition + bucket-partition write | downstream of `add-spec`: PyIceberg's `update_spec()` can't apply the spec on duckicelake at all. The "Invalid partition value" surfaced via the older `add-partition-spec` REST path; needs re-test once `add-spec` aliasing is added. | 🟢 (transitive on `add-spec`) |
+| v3 → v2 format downgrade accepted | baseline doesn't accept v3 upgrade in default tabular-rest config; deferred until baseline v3 is enabled | 🟡 (pending) |
+| Compact path missing `s3://` scheme | baseline has no compact endpoint; can't compare | ⚫ duckicelake-only feature; previously direct-probe confirmed |
+
+**Net duckicelake bugs after Phase 3 + differential: 8 confirmed (🟢)
++ 1 transitive + 2 ecosystem (⚪) + 1 pending (🟡) + 1 single-side
+(⚫).**
 
 ---
 
