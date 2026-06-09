@@ -1,0 +1,112 @@
+# Orchestration for the duckicelake integration suite.
+#
+# `just` (https://github.com/casey/just) is the only host-side tool
+# required besides Docker. All Python lives inside containers.
+#
+# PROFILE selects compose profiles. PROXY_WORKERS overrides the proxy's
+# worker count for the `concurrency` profile.
+
+set shell := ["bash", "-cu"]
+set positional-arguments
+
+profile := env_var_or_default("PROFILE", "")
+workers := env_var_or_default("PROXY_WORKERS", "1")
+compose := "docker compose"
+
+profile_args := if profile == "" { "" } else { "--profile " + profile }
+env_inline := "PROXY_WORKERS=" + workers
+
+_default:
+    @just --list
+
+# Build proxy + runner images
+build:
+    {{env_inline}} {{compose}} {{profile_args}} build proxy runner
+
+# Bring the stack up; wait for /readyz before returning
+up:
+    {{env_inline}} {{compose}} {{profile_args}} up -d
+    @just _wait-ready
+
+# Stop containers, keep volumes
+down:
+    {{compose}} {{profile_args}} down
+
+# Stop + wipe volumes (fresh state)
+nuke:
+    {{compose}} {{profile_args}} down -v
+
+# Tail logs for a service
+logs SERVICE:
+    {{compose}} logs -f "$@"
+
+# Exec into the runner
+shell:
+    {{compose}} exec runner /bin/bash
+
+# psql into the pg container
+psql:
+    {{compose}} exec pg psql -U "${POSTGRES_USER:-ducklake}" -d "${POSTGRES_DB:-ducklake}"
+
+# mc shell against minio
+mc:
+    {{compose}} run --rm --entrypoint /bin/sh minio-init -c \
+        "mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin} && exec /bin/sh"
+
+# Trino CLI into the trino container
+trino-cli:
+    {{compose}} exec trino trino --catalog iceberg
+
+# Run the full suite, or pass pytest args/paths positionally
+test *ARGS:
+    {{compose}} exec runner pytest "$@"
+
+# Run a specific file (convenience over `just test path`)
+test-file PATH:
+    {{compose}} exec runner pytest "$@"
+
+# Run tests matching a marker
+test-mark MARK:
+    {{compose}} exec runner pytest -m "$@"
+
+# Rerun last failures
+rerun:
+    {{compose}} exec runner pytest --lf
+
+# Coverage report (HTML into reports/)
+coverage:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p reports
+    {{compose}} exec runner pytest --cov=duckicelake --cov-report=html:/tests/.cov-html
+    runner_id=$({{compose}} ps -q runner)
+    docker cp "${runner_id}:/tests/.cov-html" ./reports/coverage
+
+# Lint the test code
+lint:
+    {{compose}} exec runner ruff check /tests
+    {{compose}} exec runner ruff format --check /tests
+
+# CI loop: clean slate → build → up → test → down
+ci:
+    just nuke
+    just build
+    just up
+    just test
+    just down
+
+# Block until proxy /readyz returns 200. Used by `up`; expose as a
+# standalone recipe for chained scripts.
+_wait-ready:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "[just] waiting for proxy /readyz"
+    for i in $(seq 1 60); do
+        if {{compose}} exec -T proxy curl -fs http://localhost:8181/readyz >/dev/null 2>&1; then
+            echo "[just] proxy ready"
+            exit 0
+        fi
+        sleep 1
+    done
+    echo "[just] proxy did not become ready in time" >&2
+    exit 1
