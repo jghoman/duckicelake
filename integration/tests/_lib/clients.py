@@ -23,6 +23,26 @@ def _catalog_name() -> str:
     return os.environ["CATALOG_NAME"]
 
 
+def baseline_pyiceberg_catalog() -> RestCatalog:
+    """PyIceberg catalog pointed at the tabular reference REST server.
+
+    Used for differential testing: when a finding against duckicelake
+    needs sanity-checking, exercise the same flow against the reference
+    impl and see if it behaves the same way."""
+    return load_catalog(
+        "baseline",
+        uri=os.environ["BASELINE_URL"],
+        warehouse=os.environ["BASELINE_WAREHOUSE"],
+        **{
+            "s3.endpoint": os.environ["MINIO_ENDPOINT"],
+            "s3.access-key-id": os.environ["MINIO_ACCESS_KEY"],
+            "s3.secret-access-key": os.environ["MINIO_SECRET_KEY"],
+            "s3.region": "us-east-1",
+            "s3.path-style-access": "true",
+        },
+    )
+
+
 def pyiceberg_catalog(*, token: str | None = None) -> RestCatalog:
     """Construct a PyIceberg `RestCatalog` against the in-stack proxy.
 

@@ -8,6 +8,30 @@ Tags: `behavior` (undocumented or surprising but not a bug), `bug`
 (actual incorrect behavior), `doc` (gap in README/MISSING.md/etc.),
 `compat` (client compatibility wart), `ops` (operational sharp edge).
 
+**Confidence:** `🟢 baseline-confirmed` means the finding was checked
+against `tabulario/iceberg-rest` and confirmed by differential — same
+scenario passes against the reference impl but fails against
+duckicelake. `🟡 client-only` means the finding rests on one or more
+client behaviors without a reference comparison yet.
+
+## Attribution scoreboard (live)
+
+| Finding | Differential result | Status |
+|---|---|---|
+| 404 envelope: all `NoSuchNamespaceException` | duckicelake collapses; baseline returns `NoSuchViewException` / `NoSuchTableException` | 🟢 confirmed bug |
+| PyIceberg `overwrite()` → `operation=delete` | duckicelake reports `delete`; baseline reports `append` | 🟢 confirmed bug |
+| `FixedType(N)` → `binary` | duckicelake collapses; baseline preserves `fixed[16]` | 🟢 confirmed bug |
+| Nested types as bare strings | duckicelake returns `"type": "list"`; baseline returns the full nested object and PyIceberg parses it | 🟢 confirmed bug |
+| `int → long` promotion 501 | duckicelake refuses; baseline applies it | 🟢 confirmed bug |
+| `rename-column` silently dropped | duckicelake doesn't apply; baseline does | 🟢 confirmed bug |
+| `?snapshot-id=N` ignored | **both** duckicelake and baseline return current. | ⚪ **re-classified — Iceberg-ecosystem behavior, not a duckicelake bug.** Spec apparently permits ignoring the server-side hint; clients filter via inline `metadata.snapshots[]`. |
+| Sort-order leak across tables | not yet run against baseline | 🟡 |
+| v3 → v2 format downgrade accepted | not yet run against baseline | 🟡 |
+| `add-spec` action name unrecognized | not yet run against baseline | 🟡 |
+| `UUIDType` write path failure | not yet run against baseline | 🟡 |
+| Compact path missing `s3://` scheme | baseline has no compact endpoint, can't compare | ⚫ duckicelake-only feature |
+| Trino can't read (NoSuchView misdispatch) | downstream of the 404-envelope bug → fixed by that | 🟢 (transitive) |
+
 ---
 
 ## 2026-06-09 — Meta: two compatibility axes, only one managed
@@ -46,6 +70,127 @@ Probably also `add-sort` → `add-sort-order`, possibly others — needs a
 sweep of PyIceberg / Trino / Spark current action vocabulary.
 
 ## 2026-06-09 — Phase 2 (commit actions)
+
+### `bug` `compat` — Nested types serialize as bare strings, not Iceberg-spec objects
+`tests/iceberg_types/test_nested.py::*` (5 tests, all xfail strict)
+
+The proxy returns nested-type fields (struct, list, map) with `type` as
+a **bare string** rather than the Iceberg-spec nested-type object.
+
+Direct httpx probe — a `ListType(element_type=IntegerType())` column
+comes back as:
+
+```json
+{"id": 1, "name": "tags", "required": false, "type": "list"}
+```
+
+The spec-correct shape is:
+
+```json
+{
+  "id": 1, "name": "tags", "required": false,
+  "type": {
+    "type": "list",
+    "element-id": 2,
+    "element": "int",
+    "element-required": false
+  }
+}
+```
+
+The bare-string form loses:
+- The element type (was `int`)
+- The element id (required for the manifest writer)
+- The element-required flag
+
+PyIceberg's Pydantic validator rejects every LoadTable response for a
+table with any nested column:
+
+```
+ValidationError: Unsupported field type: 'list'
+```
+
+Same shape for `struct` and `map` columns — all collapse to bare type
+strings.
+
+**Why it matters:**
+- **Nested types are completely unusable** end-to-end. Even though the
+  proxy *accepts* a nested-type schema on create (the table goes into
+  DuckLake's catalog), every subsequent client read is broken because
+  the round-trip drops the type structure.
+- This is one of the most-used features in real Iceberg workloads:
+  user events (`struct<event_type, payload_json>`), tags arrays,
+  property maps, addresses. Without nested-type support a catalog is
+  toy-grade.
+- Likely a `types.py` issue: the Iceberg → DuckDB translation maps
+  nested types to DuckDB native types, but the **reverse** (DuckDB
+  type → Iceberg JSON serialization) doesn't reconstruct the full
+  nested object.
+
+This is the most impactful finding so far. A real-world adopter trying
+to load even a moderately complex table will hit this on the first
+LoadTable.
+
+### `bug` — `FixedType(N)` collapses to `binary` on create
+`tests/iceberg_types/test_primitive_roundtrip.py::test_fixed_16` (xfail strict)
+
+`POST .../tables` with a schema field `{"type": "fixed[16]"}` lands in
+DuckLake's column store as a plain variable-length BLOB. A subsequent
+LoadTable returns the schema field as `{"type": "binary"}`, dropping
+the length constraint.
+
+Verified by direct httpx probe — no PyIceberg layer involved:
+```
+input:  FixedType(16)
+output: {"id": 1, "name": "v", "required": true, "type": "binary"}
+```
+
+**Why it matters:**
+- Iceberg spec distinguishes `fixed[N]` from `binary`. Some encoders /
+  optimizers behave differently on fixed-length columns (no length
+  prefix on Parquet plain encoding, etc.).
+- `fixed[N]` is the common shape for hash digests (16-byte UUIDs,
+  20-byte SHA-1, 32-byte SHA-256). Collapsing to `binary` means readers
+  no longer get the length guarantee.
+
+Probably an entry in `types.py`'s Iceberg → DuckDB translation table
+that maps `fixed[N]` to DuckDB's `BLOB`. Fix is to round-trip the
+length through a sidecar column or a CHECK constraint, then surface
+it back on read.
+
+### `bug` `compat` — Server-side `?snapshot-id=N` is completely ignored
+`tests/time_travel/test_snapshot_pin.py::test_load_at_first_data_snapshot` (xfail strict)
+`tests/negative/test_not_found.py::test_load_table_at_missing_snapshot_silently_ignored` (xfail strict)
+
+Combining the Phase 1 finding (non-existent snapshot id ignored) with
+the Phase 3 finding (valid snapshot id also ignored):
+
+```
+GET /v1/{prefix}/namespaces/{ns}/tables/{t}?snapshot-id=N
+```
+
+**always** returns the table at its current snapshot, regardless of
+what N is. The query parameter is parsed (no 400 / 422 response) but
+never propagated into the LoadTable materialise path.
+
+Verified for both a valid snapshot id (one returned by an earlier
+LoadTable) and a non-existent id. Same behavior in both cases.
+
+**Why it matters — client compat:**
+- PyIceberg `Table.scan(snapshot_id=N)` works **only because** PyIceberg
+  loads the whole `metadata.snapshots[]` array on LoadTable and filters
+  locally. This is robust to broken server-side pinning.
+- Trino, DuckDB iceberg-ext, and most JVM-based readers rely on the
+  REST `?snapshot-id` parameter for time travel (`FOR VERSION AS OF`).
+  None of those work against duckicelake today.
+- Spec compliance: the Iceberg REST OpenAPI spec lists `snapshot-id`
+  as an officially supported query parameter. Silently ignoring it is
+  a spec violation.
+
+**Code path to investigate:** `server.py:1218–1226` does contain a
+validation block that should set `metadata["current-snapshot-id"]` to
+the override. The block isn't taking effect — either short-circuited
+before the check or the result is discarded. Probably a small fix.
 
 ### `bug` `compat` — All 404 error envelopes use `NoSuchNamespaceException` regardless of resource type
 `tests/clients/test_trino_read.py::test_trino_reads_*` (all xfail strict)

@@ -30,6 +30,25 @@ def proxy_url() -> str:
 
 
 @pytest.fixture(scope="session")
+def baseline_url() -> str:
+    return os.environ["BASELINE_URL"]
+
+
+@pytest.fixture(scope="session")
+def baseline_http() -> Iterator[httpx.Client]:
+    """httpx client against the reference REST catalog. Baseline doesn't
+    use a prefix — paths are `/v1/namespaces`, `/v1/namespaces/{ns}/tables`,
+    etc. (no `/v1/{prefix}/...`)."""
+    with httpx.Client(base_url=os.environ["BASELINE_URL"], timeout=30.0) as c:
+        yield c
+
+
+@pytest.fixture
+def baseline_pyiceberg() -> Any:
+    return clients.baseline_pyiceberg_catalog()
+
+
+@pytest.fixture(scope="session")
 def catalog_name() -> str:
     return os.environ["CATALOG_NAME"]
 

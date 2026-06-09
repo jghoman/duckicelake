@@ -130,6 +130,34 @@ services:
       - warning
     networks: [iceberg_net]
 
+  # Reference REST catalog for differential testing. duckicelake's
+  # behaviour is sanity-checked against this baseline — when a test
+  # fails against duckicelake but passes against baseline, the finding
+  # is a real duckicelake bug. When both fail the same way, it's an
+  # Iceberg-ecosystem quirk (PyIceberg, spec ambiguity, etc.).
+  baseline-rest:
+    image: tabulario/iceberg-rest:latest
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://${MINIO_BUCKET:-lakehouse}/baseline/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports:
+      - "8182:8181"
+    healthcheck:
+      # Tabular image has no curl. Use bash's /dev/tcp.
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8181"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks: [iceberg_net]
+
   trino:
     image: trinodb/trino:latest
     depends_on:
@@ -156,8 +184,12 @@ services:
     depends_on:
       proxy:
         condition: service_healthy
+      baseline-rest:
+        condition: service_healthy
     environment:
       PROXY_URL: http://proxy:8181
+      BASELINE_URL: http://baseline-rest:8181
+      BASELINE_WAREHOUSE: s3://${MINIO_BUCKET:-lakehouse}/baseline/
       TRINO_HOST: trino
       TRINO_PORT: "8080"
       PG_HOST: pg
