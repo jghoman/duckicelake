@@ -84,6 +84,46 @@ def http_client(proxy_url: str, oauth_token: str | None) -> Iterator[httpx.Clien
 
 
 @pytest.fixture
+def unique_name(
+    http_client: httpx.Client,
+    catalog_name: str,
+    s3_bucket: str,
+) -> Iterator[Any]:
+    """Factory returning fresh random namespace names. Each name returned
+    is added to a cleanup list and torn down at end-of-test, whether or
+    not the test actually created the namespace.
+
+    Used by tests that exercise namespace/table CRUD themselves and so
+    can't take the pre-created `namespace` fixture.
+    """
+    issued: list[str] = []
+
+    def make(prefix: str = "it") -> str:
+        n = state.random_namespace(prefix)
+        issued.append(n)
+        return n
+
+    yield make
+
+    for ns in issued:
+        try:
+            list_resp = http_client.get(f"/v1/{catalog_name}/namespaces/{ns}/tables")
+            if list_resp.status_code == 200:
+                for ident in list_resp.json().get("identifiers", []):
+                    http_client.delete(
+                        f"/v1/{catalog_name}/namespaces/{ns}/tables/{ident['name']}",
+                        params={"purgeRequested": "true"},
+                    )
+            http_client.delete(f"/v1/{catalog_name}/namespaces/{ns}")
+        except Exception:
+            pass
+        try:
+            state.purge_s3_prefix(s3_bucket, f"data/{ns}/")
+        except Exception:
+            pass
+
+
+@pytest.fixture
 def namespace(
     http_client: httpx.Client,
     catalog_name: str,

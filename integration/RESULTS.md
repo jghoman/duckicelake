@@ -10,6 +10,80 @@ Tags: `behavior` (undocumented or surprising but not a bug), `bug`
 
 ---
 
+## 2026-06-09 — Phase 1 (negative)
+
+### `bug` — `?snapshot-id=N` silently ignores non-existent ids
+`tests/negative/test_not_found.py::test_load_table_at_missing_snapshot_silently_ignored` (regression pin)
+
+`GET /v1/{prefix}/namespaces/{ns}/tables/{t}?snapshot-id=999999999999`
+returns 200 with the *current* snapshot id in the response, not 400 or
+404. The README's "?snapshot-id=N pins a historical snapshot for
+time-travel" claim is false for non-existent ids.
+
+Code path: `server.py:1218–1226` does contain a validation block
+(`if not any(s["snapshot-id"] == snapshot_id_override for s in ...)`
+raises 400), but the test shows it isn't taking effect on the standard
+LoadTable path. Either the override is short-circuited before the
+check (type coercion, `None` fallback) or the check is reached but its
+result is discarded. Worth a focused investigation in `time_travel/`
+during Phase 3.
+
+**Why it matters:** clients doing time-travel reads will silently get
+*current* data when their pin is wrong. Common cause: stale snapshot
+ids cached client-side after compaction or expiry. The user thinks
+they're querying as-of-T, gets as-of-now, sees data they shouldn't.
+
+### `doc` — `summary.md` claim that `properties` are dropped on create is WRONG
+`tests/negative/test_create_drops_fields.py::test_create_with_properties_persists_to_sidecar`
+
+summary.md §4 ("Things silently dropped on create") listed
+`req.properties` as embedded in the response doc but not persisted to
+the sidecar. The integration test refutes this: a fresh LoadTable after
+create returns the properties, including a `ducklake.snapshot-id` entry
+the proxy adds itself.
+
+So **`properties` on create do work correctly.** Update summary.md to
+remove that bullet, and keep the `partition-spec` / `write-order` /
+`stage-create` bullets which are still accurate (tested separately and
+confirmed dropped / 501).
+
+## 2026-06-09 — Phase 1 (surface)
+
+### `bug` — `admin/compact` rewrites files with paths missing the `s3://` scheme
+`tests/surface/test_admin.py::test_compact_then_scan_finds_files` (xfail, strict)
+
+Sequence:
+1. Create a table.
+2. PyIceberg `append` N times — each file lands in the manifest with
+   `file_path` = `s3://lakehouse/data/<ns>/<t>/data/...parquet`. Scans
+   work.
+3. `POST /v1/{prefix}/admin/namespaces/{ns}/tables/{t}/compact` — proxy
+   calls `ducklake_merge_adjacent_files` + `ducklake_cleanup_old_files`,
+   returns 200.
+4. `LoadTable` after compact — the manifest entries for the rewritten
+   files have `file_path` = `lakehouse/data/<ns>/<t>/data/...parquet`
+   (no scheme). PyArrow's filesystem dispatch routes them to the local
+   filesystem; the scan fails with
+   `FileNotFoundError: Path does not exist 'lakehouse/...'`.
+
+Disambiguated against multi-append-without-compact via a direct
+`docker compose exec runner python -c ...` check: three sequential
+appends in the same test path produce three `s3://...` paths and a
+successful scan. So the issue is in the compact materialisation, not in
+PyIceberg writes.
+
+**Why it matters:** any operator running `compact` periodically (the
+README endorses it as cron-safe) silently breaks every Iceberg client
+that uses PyArrow's filesystem dispatch on the resulting tables —
+which is PyIceberg, and likely Trino + Spark via Hadoop-style FS
+selection too. Compact is meant to be a no-op for readers; today it's
+a footgun.
+
+**Root cause to verify:** likely in `materialize.py` or `catalog.py`'s
+post-compact registration. DuckLake's `ducklake_data_file.path` for
+compacted files is probably stored without the bucket scheme, and the
+proxy doesn't prepend `s3://{bucket}/` the way it does for inserts.
+
 ## 2026-06-09 — Phase 0 smoke
 
 ### `behavior` `doc` — `CREATE TABLE` emits a schema-only snapshot
