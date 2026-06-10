@@ -108,13 +108,16 @@ def duckdb_iceberg_conn() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def duckdb_ducklake_conn() -> duckdb.DuckDBPyConnection:
+def duckdb_ducklake_conn(*, disable_inlining: bool = False) -> duckdb.DuckDBPyConnection:
     """DuckDB connection ATTACHing the DuckLake catalog directly.
 
     Bypasses the proxy entirely — exercises the DuckLake-direct write
-    surface from the hybrid-write model. `DATA_INLINING_ROW_LIMIT 0` is
-    not set here on purpose so tests in `write_surfaces/` can verify
-    the sharp edge documented in summary.md §6.
+    surface from the hybrid-write model.
+
+    `disable_inlining=False` by default so the inlining sharp edge from
+    summary.md §6 is exercised. Pass `disable_inlining=True` to mirror
+    the proxy's recommended ATTACH (`DATA_INLINING_ROW_LIMIT 0`) for
+    happy-path round-trip tests.
     """
     con = duckdb.connect()
     con.execute("INSTALL ducklake; LOAD ducklake;")
@@ -139,10 +142,11 @@ def duckdb_ducklake_conn() -> duckdb.DuckDBPyConnection:
     )
     bucket = os.environ["MINIO_BUCKET"]
     data_path = f"s3://{bucket}/data/"
+    inline_opt = ", DATA_INLINING_ROW_LIMIT 0" if disable_inlining else ""
     con.execute(
         f"""
         ATTACH 'ducklake:postgres:{dsn}' AS lake (
-            DATA_PATH '{data_path}'
+            DATA_PATH '{data_path}'{inline_opt}
         )
         """
     )

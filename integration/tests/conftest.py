@@ -207,7 +207,21 @@ def duckdb_iceberg() -> Iterator[Any]:
 
 @pytest.fixture
 def duckdb_ducklake() -> Iterator[Any]:
-    con = clients.duckdb_ducklake_conn()
+    """DuckLake-direct connection with **inlining enabled** (default).
+    Use the sharp-edge tests in write_surfaces/ to exercise the gap."""
+    con = clients.duckdb_ducklake_conn(disable_inlining=False)
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+@pytest.fixture
+def duckdb_ducklake_no_inlining() -> Iterator[Any]:
+    """DuckLake-direct connection mirroring the proxy's recommended
+    `DATA_INLINING_ROW_LIMIT 0` ATTACH. Use for happy-path round-trip
+    tests where we want every INSERT to land as a Parquet file."""
+    con = clients.duckdb_ducklake_conn(disable_inlining=True)
     try:
         yield con
     finally:
