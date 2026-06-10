@@ -58,6 +58,74 @@ def test_compact_returns_ok_after_writes(http_client, pyiceberg, namespace, cata
     ).status_code in (200, 204)
 
 
+def test_compact_idempotent_after_writes(pyiceberg, http_client, namespace, catalog_name):
+    """Multiple compact calls on the same table must all return 200.
+    README says compact is cron-safe; verify the idempotence claim."""
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import IntegerType, NestedField
+
+    table = pyiceberg.create_table(
+        f"{namespace}.t",
+        schema=Schema(NestedField(1, "id", IntegerType(), required=True)),
+    )
+    arrow_schema = pa.schema([pa.field("id", pa.int32(), nullable=False)])
+    for batch in ([1, 2], [3, 4]):
+        table.append(pa.Table.from_pydict({"id": batch}, schema=arrow_schema))
+
+    url = f"/v1/{catalog_name}/admin/namespaces/{namespace}/tables/t/compact"
+    for _ in range(3):
+        r = http_client.post(url)
+        assert r.status_code in (200, 204), r.text
+
+
+def test_compact_then_loadtable_still_works(pyiceberg, http_client, namespace, catalog_name):
+    """Even though scan-after-compact is broken (see other test), a
+    bare LoadTable after compact must still return valid metadata."""
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import IntegerType, NestedField
+
+    table = pyiceberg.create_table(
+        f"{namespace}.t",
+        schema=Schema(NestedField(1, "id", IntegerType(), required=True)),
+    )
+    arrow_schema = pa.schema([pa.field("id", pa.int32(), nullable=False)])
+    for batch in ([1, 2], [3, 4]):
+        table.append(pa.Table.from_pydict({"id": batch}, schema=arrow_schema))
+
+    http_client.post(
+        f"/v1/{catalog_name}/admin/namespaces/{namespace}/tables/t/compact"
+    ).raise_for_status()
+
+    r = http_client.get(f"/v1/{catalog_name}/namespaces/{namespace}/tables/t")
+    assert r.status_code == 200, r.text
+    md = r.json()["metadata"]
+    assert md["current-snapshot-id"] is not None
+
+
+def test_compact_advances_snapshot(pyiceberg, http_client, namespace, catalog_name):
+    """Compact registers new files via DuckLake → produces a DuckLake
+    snapshot → proxy materialises it as a new Iceberg snapshot. So
+    current-snapshot-id must advance after compact."""
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import IntegerType, NestedField
+
+    table = pyiceberg.create_table(
+        f"{namespace}.t",
+        schema=Schema(NestedField(1, "id", IntegerType(), required=True)),
+    )
+    arrow_schema = pa.schema([pa.field("id", pa.int32(), nullable=False)])
+    for batch in ([1, 2], [3, 4], [5, 6]):
+        table.append(pa.Table.from_pydict({"id": batch}, schema=arrow_schema))
+
+    pre = pyiceberg.load_table(f"{namespace}.t").current_snapshot().snapshot_id
+    http_client.post(
+        f"/v1/{catalog_name}/admin/namespaces/{namespace}/tables/t/compact"
+    ).raise_for_status()
+    post = pyiceberg.load_table(f"{namespace}.t").current_snapshot().snapshot_id
+
+    assert post != pre, "compact should produce a new snapshot when rewriting files"
+
+
 @pytest.mark.regression
 @pytest.mark.xfail(
     reason=(

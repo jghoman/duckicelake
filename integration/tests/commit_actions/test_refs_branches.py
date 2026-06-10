@@ -79,6 +79,26 @@ def test_write_to_non_main_branch_returns_501(
     assert r.status_code == 501, r.text
 
 
+def test_read_only_branch_scan_returns_pinned_data(
+    pyiceberg, http_client, catalog_name, namespace
+):
+    """README claims branches act as read-only pointers. Verify the
+    READ path: pin a branch to snapshot N, scan via that branch,
+    expect snapshot N's row set."""
+    table = pyiceberg.create_table(f"{namespace}.t", schema=basic_schema())
+    table.append(basic_arrow_rows([1, 2]))
+    snap_at_2 = pyiceberg.load_table(f"{namespace}.t").current_snapshot().snapshot_id
+
+    _set_branch(http_client, catalog_name, namespace, "t", "v1", snap_at_2).raise_for_status()
+
+    table.append(basic_arrow_rows([3, 4, 5]))
+
+    fresh = pyiceberg.load_table(f"{namespace}.t")
+    branch_snap = fresh.metadata.refs["v1"].snapshot_id
+    rows_at_branch = fresh.scan(snapshot_id=branch_snap).to_arrow()
+    assert sorted(rows_at_branch.column("id").to_pylist()) == [1, 2]
+
+
 def test_main_branch_always_present_and_tracks_head(pyiceberg, namespace):
     table = pyiceberg.create_table(f"{namespace}.t", schema=basic_schema())
     for batch in ([1], [2], [3]):

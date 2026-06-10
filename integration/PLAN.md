@@ -161,3 +161,11 @@ approval.
   reason linking the upstream issue, not `skip`.
 - Negative tests assert the exact status code + the `error.message`
   field; the proxy's error envelope shape is part of the spec contract.
+- **Never assert on absolute snapshot-id values.** The DuckLake
+  snapshot-id counter is global to the PG database, not scoped per
+  table or per namespace; the value at any point depends on every
+  prior test that ever ran against the same PG. Always use relative
+  comparisons (captured pre-state vs. post-state, or `!=` between two
+  values from the same test). The `nuke` recipe wipes PG between full
+  CI runs; individual test runs cannot assume any specific starting
+  value.

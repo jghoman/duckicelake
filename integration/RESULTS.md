@@ -14,6 +14,22 @@ scenario passes against the reference impl but fails against
 duckicelake. `🟡 client-only` means the finding rests on one or more
 client behaviors without a reference comparison yet.
 
+## QE-review follow-ups (Phase 3.6)
+
+Following a Lead-QE coverage review, added differential / disambiguation tests and discovered:
+
+| New finding | Tag | Status |
+|---|---|---|
+| Pydantic 422 responses use FastAPI's `{"detail": [...]}` envelope, not Iceberg spec `{"error": {...}}` | `bug` `compat` | 🟢 confirmed (direct-probe; baseline differential doesn't apply — spec-shape is unambiguous) |
+| `day` partition transform writes fail "Invalid partition value" even via the proxy-accepted `add-partition-spec` action name | `bug` | 🟢 confirmed (disambiguated from the `add-spec` finding) |
+| `bucket` partition transform writes fail same shape, independent of `add-spec` | `bug` | 🟢 confirmed |
+| Nested types round-trip cleanly end-to-end on baseline (list-of-int, list-of-string, struct, map) | `validation` | ✅ confirms nested-type bug is purely in duckicelake's schema serialisation, not deeper |
+| `truncate[N]` partition write **works** correctly through the old action name | `validation` | ✅ disambiguates: not all non-identity transforms broken |
+| Compact preserves LoadTable and advances current-snapshot-id | `validation` | ✅ compaction itself is OK; only the post-compact scan path is broken (s3:// scheme drop) |
+| Read-only branches: scan via the branch's snapshot_id returns the pinned snapshot's rows | `validation` | ✅ branch READ path works as advertised |
+| Unknown / missing commit-action returns 4xx-5xx (varies between 422, 501) | `behavior` | ⚪ acceptable — no hard spec mandate; current behavior pinned |
+| `dropTable?purgeRequested=true` actually clears S3 objects | `validation` | ✅ already covered by `surface/test_tables_crud.py::test_drop_table_with_purge_clears_s3` (predates QE review) |
+
 ## Attribution scoreboard (live)
 
 | Finding | Differential result | Status |

@@ -77,21 +77,25 @@ def test_default_sort_order_id_advances(http_client, catalog_name, namespace):
 
 
 @pytest.mark.regression
+@pytest.mark.xfail(
+    reason=(
+        "BASELINE-CONFIRMED duckicelake bug: `add-sort-order` on table B "
+        "returns a sort-order containing fields from earlier writes on "
+        "*other* tables. Baseline scopes per-table correctly (1 field); "
+        "duckicelake leaks (≥2). When the leak is fixed, this xfail "
+        "flips to XPASS and CI surfaces the change. See RESULTS.md."
+    ),
+    strict=True,
+)
 def test_sort_order_leaks_fields_across_tables(
     http_client, catalog_name, namespace, unique_name
 ):
-    """Bug: `add-sort-order` on table B returns a sort-order including
-    fields from earlier sort-order writes on table A.
-
-    Steps:
-      1. Make table A; add a sort-order with one field (source-id 2 asc).
+    """Steps:
+      1. Make table A; add a sort-order with one field (source-id 1 asc).
       2. Make table B in a *different* namespace; add a sort-order with
          one field (source-id 1 desc).
-      3. LoadTable B — observe that `sort-orders[1].fields` contains
-         BOTH A's field and B's field.
-
-    Pin the current (broken) behavior; when fixed, this test fails and
-    forces a deliberate update."""
+      3. LoadTable B — assert sort-order has EXACTLY 1 field (spec-correct
+         behavior). The xfail records that today it has >=2."""
     ns_a = unique_name()
     http_client.post(
         f"/v1/{catalog_name}/namespaces",
@@ -146,9 +150,9 @@ def test_sort_order_leaks_fields_across_tables(
         f"/v1/{catalog_name}/namespaces/{namespace}/tables/t"
     ).json()["metadata"]
     so = next(s for s in md["sort-orders"] if s["order-id"] == 1)
-    # Bug pin: at least 2 fields in B's order-id=1 — including A's.
-    # When the leak is fixed, we expect exactly 1.
-    assert len(so["fields"]) >= 2, (
-        "Sort-order leakage may have been fixed — flip the assertion "
-        "to `== 1` and remove this regression pin. See RESULTS.md."
+    # Spec-correct: B's sort-order should have exactly one field (the
+    # one we just set). xfail records the current broken behavior
+    # (>=2 because of cross-table leakage).
+    assert len(so["fields"]) == 1, (
+        f"Sort-order leakage still present: B has {len(so['fields'])} fields"
     )
