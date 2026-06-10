@@ -1,0 +1,229 @@
+# docker-compose stack for the integration suite.
+#
+# Build context is the repo root so the proxy + runner images can COPY
+# `src/` and `pyproject.toml` directly. All container paths are relative
+# to /workspace inside the containers.
+#
+# Profiles:
+#   (none)        single-worker proxy, OAuth off — what most tests need
+#   auth          OAuth enabled
+#   concurrency   proxy runs --workers 4
+#
+# Service start order is enforced via depends_on with service_healthy /
+# service_completed_successfully conditions; nothing relies on sleep.
+
+name: duckicelake-integration
+
+x-proxy-env: &proxy-env
+  DUCKICELAKE_PG_HOST: pg
+  DUCKICELAKE_PG_PORT: "5432"
+  DUCKICELAKE_PG_USER: ${POSTGRES_USER:-ducklake}
+  DUCKICELAKE_PG_DATABASE: ${POSTGRES_DB:-ducklake}
+  DUCKICELAKE_CATALOG: ${DUCKICELAKE_CATALOG:-lake}
+  DUCKICELAKE_S3_ENDPOINT: http://minio:9000
+  DUCKICELAKE_S3_REGION: us-east-1
+  DUCKICELAKE_S3_BUCKET: ${MINIO_BUCKET:-lakehouse}
+  DUCKICELAKE_S3_ROOT_KEY: ${MINIO_ROOT_USER:-minioadmin}
+  DUCKICELAKE_S3_ROOT_SECRET: ${MINIO_ROOT_PASSWORD:-minioadmin}
+  DUCKICELAKE_S3_PREFIX: ${DUCKICELAKE_S3_PREFIX:-data/}
+  DUCKICELAKE_S3_PATH_STYLE: "1"
+  DUCKICELAKE_DEFAULT_FORMAT_VERSION: ${DUCKICELAKE_DEFAULT_FORMAT_VERSION:-2}
+  DUCKICELAKE_LOG_FORMAT: ${DUCKICELAKE_LOG_FORMAT:-text}
+  DUCKICELAKE_LOG_LEVEL: ${DUCKICELAKE_LOG_LEVEL:-INFO}
+
+services:
+  pg:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ducklake}
+      POSTGRES_DB: ${POSTGRES_DB:-ducklake}
+      POSTGRES_HOST_AUTH_METHOD: ${POSTGRES_HOST_AUTH_METHOD:-trust}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ducklake} -d ${POSTGRES_DB:-ducklake}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [iceberg_net]
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [iceberg_net]
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+    entrypoint: ["/bin/sh", "/bootstrap.sh"]
+    volumes:
+      - ./docker/minio-bootstrap.sh:/bootstrap.sh:ro
+    restart: "no"
+    networks: [iceberg_net]
+
+  proxy-init:
+    build:
+      context: ..
+      dockerfile: integration/docker/proxy.Dockerfile
+    image: duckicelake-proxy:integration
+    pull_policy: never
+    depends_on:
+      pg:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *proxy-env
+    command: ["python", "-m", "duckicelake.bootstrap"]
+    restart: "no"
+    networks: [iceberg_net]
+
+  proxy:
+    build:
+      context: ..
+      dockerfile: integration/docker/proxy.Dockerfile
+    image: duckicelake-proxy:integration
+    pull_policy: never
+    depends_on:
+      proxy-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *proxy-env
+      # Auth-profile-only — empty by default.
+      DUCKICELAKE_OAUTH_JWT_SECRET: ${DUCKICELAKE_OAUTH_JWT_SECRET:-}
+      DUCKICELAKE_OAUTH_CLIENTS: ${DUCKICELAKE_OAUTH_CLIENTS:-}
+      DUCKICELAKE_OAUTH_ISSUER: ${DUCKICELAKE_OAUTH_ISSUER:-duckicelake}
+      DUCKICELAKE_REQUIRE_AUTH: ${DUCKICELAKE_REQUIRE_AUTH:-}
+    ports:
+      - "8181:8181"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8181/readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    command:
+      - uvicorn
+      - duckicelake.server:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8181"
+      - --workers
+      - "${PROXY_WORKERS:-1}"
+      - --log-level
+      - warning
+    networks: [iceberg_net]
+
+  # Reference REST catalog for differential testing. duckicelake's
+  # behaviour is sanity-checked against this baseline — when a test
+  # fails against duckicelake but passes against baseline, the finding
+  # is a real duckicelake bug. When both fail the same way, it's an
+  # Iceberg-ecosystem quirk (PyIceberg, spec ambiguity, etc.).
+  baseline-rest:
+    image: tabulario/iceberg-rest:latest
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://${MINIO_BUCKET:-lakehouse}/baseline/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports:
+      - "8182:8181"
+    healthcheck:
+      # Tabular image has no curl. Use bash's /dev/tcp.
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8181"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks: [iceberg_net]
+
+  trino:
+    image: trinodb/trino:latest
+    depends_on:
+      proxy:
+        condition: service_healthy
+    volumes:
+      - ./docker/trino/config.properties:/etc/trino/config.properties:ro
+      - ./docker/trino/node.properties:/etc/trino/node.properties:ro
+      - ./docker/trino/jvm.config:/etc/trino/jvm.config:ro
+      - ./docker/trino/catalog/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/info"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [iceberg_net]
+
+  runner:
+    build:
+      context: .
+      dockerfile: docker/runner.Dockerfile
+    depends_on:
+      proxy:
+        condition: service_healthy
+      baseline-rest:
+        condition: service_healthy
+    environment:
+      PROXY_URL: http://proxy:8181
+      BASELINE_URL: http://baseline-rest:8181
+      BASELINE_WAREHOUSE: s3://${MINIO_BUCKET:-lakehouse}/baseline/
+      TRINO_HOST: trino
+      TRINO_PORT: "8080"
+      PG_HOST: pg
+      PG_PORT: "5432"
+      PG_USER: ${POSTGRES_USER:-ducklake}
+      PG_DATABASE: ${POSTGRES_DB:-ducklake}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+      CATALOG_NAME: ${DUCKICELAKE_CATALOG:-lake}
+      # When the `auth` profile is on, tests use these to mint tokens.
+      # Default empty so the oauth_token fixture short-circuits to None
+      # in non-auth profiles. Populate in .env when PROFILE=auth.
+      OAUTH_CLIENT_ID: ${OAUTH_CLIENT_ID:-}
+      OAUTH_CLIENT_SECRET: ${OAUTH_CLIENT_SECRET:-}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTEST_ADDOPTS: "--color=yes"
+      # Source bind-mount makes `from duckicelake.pyiceberg_v3 import install`
+      # work in v3 tests without baking the package into the runner image.
+      PYTHONPATH: /workspace/src
+    volumes:
+      - ./tests:/tests:rw
+      - ../src:/workspace/src:ro
+      - runner_cache:/root/.cache
+    working_dir: /tests
+    command: ["tail", "-f", "/dev/null"]
+    networks: [iceberg_net]
+
+networks:
+  iceberg_net:
+    driver: bridge
+
+volumes:
+  pg_data:
+  minio_data:
+  runner_cache:

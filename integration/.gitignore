@@ -1,0 +1,8 @@
+.env
+reports/
+.coverage
+.cov-html/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
